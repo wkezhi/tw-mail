@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tw-mail"
+version = "0.1.0"
+description = "Read-only Apple Mail filesystem and vector search for coding agents."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  { name = "tw-mail contributors" }
+]
+keywords = ["apple-mail", "emlx", "email", "agent", "cli", "local-first", "embeddings", "reranking"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Communications :: Email",
+  "Topic :: Utilities",
+]
+dependencies = [
+  "fastembed>=0.7.0",
+  "numpy>=1.26",
+]
+
+[project.scripts]
+tw-mail = "tw_mail.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tw_mail"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

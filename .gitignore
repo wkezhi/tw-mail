@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+.DS_Store
+
+# agent-mail writes its index to the user cache directory by default, but keep
+# local test/dev caches out of git too.
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
