@@ -2,7 +2,7 @@
 
 `tw-mail` is a read-only CLI for letting coding agents use Apple Mail as a local information source without touching Mail's private databases or mutating mail state.
 
-It scans Apple Mail `.emlx` message files from the filesystem, parses RFC 822 email content with Python's standard library, and builds a separate SQLite cache under the user's cache directory. The cache supports exact keyword search with SQLite FTS plus local vector search and reranking with small open-source ONNX models through FastEmbed.
+It scans Apple Mail `.emlx` message files from the filesystem, parses RFC 822 email content with Python's standard library, and builds a separate SQLite cache under the user's cache directory. The cache supports exact keyword search with SQLite FTS plus local vector search, HNSW approximate nearest neighbor retrieval, and reranking with small open-source ONNX models through FastEmbed.
 
 Agents query that cache through a small CLI instead of poking around in `~/Library/Mail` directly.
 
@@ -95,6 +95,8 @@ Build or refresh the local vector cache:
 tw-mail vector-index
 ```
 
+`vector-index` also builds a small HNSW sidecar next to the SQLite cache for fast semantic retrieval. Use `--no-ann` to skip the sidecar and keep only the exact vector scan fallback.
+
 For an initial smoke test:
 
 ```sh
@@ -119,6 +121,8 @@ tw-mail context "what did this vendor say about renewal timing?" --limit 8
 tw-mail context "messages about SOC 2 and security review" --json
 tw-mail context "intro from seed investor" --since 2026-01-01 --mailbox Inbox
 ```
+
+`context` uses the HNSW ANN sidecar automatically when it is present and fresh, then falls back to an exact NumPy vector scan when the sidecar is missing or stale. Use `--no-ann` to force exact search, or `--ann-ef` to raise/lower the HNSW search breadth.
 
 Show one result:
 
@@ -245,6 +249,7 @@ TW_MAIL_CACHE=/tmp/tw-mail.sqlite tw-mail search "receipt"
 
 - Embeddings: `BAAI/bge-small-en-v1.5`
 - Reranking: `Xenova/ms-marco-MiniLM-L-6-v2`
+- ANN retrieval: `hnswlib` with cosine distance over locally stored embeddings
 
 The first vector command may download model files into the normal Hugging Face/FastEmbed cache on the local machine. After that, search runs in-process with no server and no mailbox data sent to an external API.
 
@@ -265,8 +270,9 @@ Vector retrieval is a second stage:
 
 1. `tw-mail vector-index` chunks indexed messages into compact context blocks.
 2. Each chunk is embedded locally and stored as a normalized float32 vector in SQLite.
-3. `tw-mail context` embeds the query, runs cosine similarity against cached vectors, and returns the best candidate chunks.
-4. By default, top vector candidates are reranked locally with a small cross-encoder before being returned to the agent.
+3. `tw-mail vector-index` writes a model-specific HNSW ANN sidecar under `index.sqlite.ann/`.
+4. `tw-mail context` embeds the query, retrieves nearest chunks from the ANN sidecar when it is fresh, and falls back to an exact NumPy vector scan otherwise.
+5. By default, top vector candidates are reranked locally with a small cross-encoder before being returned to the agent.
 
 This gives agents a TrueMemory-style source of context over email: installable, local, citation-friendly, and usable through shell commands.
 
@@ -276,7 +282,7 @@ This gives agents a TrueMemory-style source of context over email: installable, 
 - HTML mail is converted to rough text.
 - Messages not downloaded by Apple Mail are unavailable.
 - Extremely large message bodies are truncated in the index, though `show --body` can read more from source.
-- Vector search scans cached vectors in-process; it is designed for local personal mail, not multi-tenant server search.
+- Vector search is designed for local personal mail, not multi-tenant server search. HNSW ANN retrieval is fast, but highly restrictive date/mailbox filters may require a broader candidate search.
 - First vector use may need internet access to download open-source model files.
 - This is a local evidence/search tool, not a mail client.
 

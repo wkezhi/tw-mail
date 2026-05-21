@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, TextIO
 
 from .index import connect, parse_date_bound
+from .mailbox import default_cache_path
 
 
 DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
@@ -22,6 +25,24 @@ class VectorIndexStats:
     messages_unchanged: int = 0
     chunks_indexed: int = 0
     chunks_skipped_by_cap: int = 0
+    ann_indexed: bool = False
+    ann_path: str | None = None
+    ann_error: str | None = None
+
+
+@dataclass(frozen=True)
+class AnnBuildStats:
+    indexed: bool = False
+    path: str | None = None
+    count: int = 0
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class LoadedAnnIndex:
+    index: Any
+    chunk_ids: list[str]
+    count: int
 
 
 def vector_index(
@@ -33,6 +54,7 @@ def vector_index(
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     max_chunks_per_message: int = DEFAULT_MAX_CHUNKS_PER_MESSAGE,
     batch_size: int = 64,
+    build_ann: bool = True,
     progress_every: int | None = None,
     progress_stream: TextIO | None = None,
 ) -> VectorIndexStats:
@@ -122,13 +144,84 @@ def vector_index(
     conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)", ("vector_model", model))
     conn.commit()
     conn.close()
+
+    ann_stats = AnnBuildStats()
+    if build_ann:
+        ann_stats = build_ann_index(cache_path, model=model)
+
     return VectorIndexStats(
         messages_seen=seen,
         messages_indexed=indexed_messages,
         messages_unchanged=unchanged_messages,
         chunks_indexed=indexed_chunks,
         chunks_skipped_by_cap=skipped_chunks,
+        ann_indexed=ann_stats.indexed,
+        ann_path=ann_stats.path,
+        ann_error=ann_stats.error,
     )
+
+
+def build_ann_index(
+    cache_path: Path | None = None,
+    *,
+    model: str = DEFAULT_EMBEDDING_MODEL,
+    ef_construction: int = 200,
+    m: int = 16,
+) -> AnnBuildStats:
+    try:
+        hnswlib = _hnswlib()
+        np = _numpy()
+    except RuntimeError as exc:
+        return AnnBuildStats(error=str(exc))
+
+    resolved_cache = _resolved_cache_path(cache_path)
+    conn = connect(resolved_cache)
+    rows = conn.execute(
+        """
+        SELECT chunk_id, dim, vector
+        FROM vectors
+        WHERE model = ?
+        ORDER BY rowid
+        """,
+        (model,),
+    ).fetchall()
+    if not rows:
+        conn.close()
+        return AnnBuildStats(error=f"no vectors found for model: {model}")
+
+    dim = int(rows[0]["dim"])
+    if any(int(row["dim"]) != dim for row in rows):
+        conn.close()
+        return AnnBuildStats(error=f"mixed vector dimensions found for model: {model}")
+
+    matrix = np.vstack([np.frombuffer(row["vector"], dtype="float32", count=dim) for row in rows]).astype("float32")
+    labels = np.arange(len(rows), dtype=np.int64)
+
+    index = hnswlib.Index(space="cosine", dim=dim)
+    index.init_index(max_elements=len(rows), ef_construction=ef_construction, M=m)
+    index.add_items(matrix, labels)
+    index.set_ef(min(max(50, len(rows)), 400))
+
+    ann_path, meta_path = _ann_paths(resolved_cache, model)
+    ann_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ann = ann_path.with_suffix(ann_path.suffix + ".tmp")
+    tmp_meta = meta_path.with_suffix(meta_path.suffix + ".tmp")
+    index.save_index(str(tmp_ann))
+
+    meta = {
+        "version": 1,
+        "model": model,
+        "dim": dim,
+        "count": len(rows),
+        "space": "cosine",
+        "signature": _vector_signature(conn, model),
+        "chunk_ids": [row["chunk_id"] for row in rows],
+    }
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    tmp_ann.replace(ann_path)
+    tmp_meta.replace(meta_path)
+    conn.close()
+    return AnnBuildStats(indexed=True, path=str(ann_path), count=len(rows))
 
 
 def semantic_search(
@@ -138,6 +231,8 @@ def semantic_search(
     model: str = DEFAULT_EMBEDDING_MODEL,
     reranker_model: str = DEFAULT_RERANKER_MODEL,
     rerank: bool = True,
+    use_ann: bool = True,
+    ann_ef: int = 200,
     limit: int = 8,
     candidates: int = 40,
     since: str | None = None,
@@ -149,20 +244,54 @@ def semantic_search(
     query_vec = _normalize(np.asarray(list(embedder.embed([query]))[0], dtype="float32"), np)
 
     conn = connect(cache_path)
-    where = ["v.model = ?"]
-    params: list[Any] = [model]
+    filters: list[str] = []
+    params: list[Any] = []
     since_ts = parse_date_bound(since)
     until_ts = parse_date_bound(until, end_of_day=True)
     if since_ts is not None:
-        where.append("(c.date_ts IS NULL OR c.date_ts >= ?)")
+        filters.append("(c.date_ts IS NULL OR c.date_ts >= ?)")
         params.append(since_ts)
     if until_ts is not None:
-        where.append("(c.date_ts IS NULL OR c.date_ts <= ?)")
+        filters.append("(c.date_ts IS NULL OR c.date_ts <= ?)")
         params.append(until_ts)
     if mailbox:
-        where.append("c.mailbox LIKE ?")
+        filters.append("c.mailbox LIKE ?")
         params.append(f"%{mailbox}%")
 
+    target = max(candidates, limit)
+    scored: list[dict[str, Any]] | None = None
+    if use_ann:
+        scored = _ann_candidates(
+            conn,
+            np,
+            query_vec,
+            _resolved_cache_path(cache_path),
+            model,
+            filters,
+            params,
+            target=target,
+            ef=ann_ef,
+        )
+    if scored is None:
+        scored = _exact_candidates(conn, np, query_vec, model, filters, params)
+    conn.close()
+
+    scored.sort(key=lambda item: item["vector_score"], reverse=True)
+    top = scored[:target]
+    if rerank and top:
+        top = rerank_results(query, top, reranker_model)
+    return top[:limit]
+
+
+def _exact_candidates(
+    conn: sqlite3.Connection,
+    np: Any,
+    query_vec: Any,
+    model: str,
+    filters: list[str],
+    params: list[Any],
+) -> list[dict[str, Any]]:
+    where = ["v.model = ?", *filters]
     rows = conn.execute(
         f"""
         SELECT c.*, v.vector, v.dim
@@ -170,24 +299,120 @@ def semantic_search(
         JOIN vectors v ON v.chunk_id = c.chunk_id
         WHERE {" AND ".join(where)}
         """,
-        params,
+        [model, *params],
     ).fetchall()
-    conn.close()
+    if not rows:
+        return []
 
+    dims = {int(row["dim"]) for row in rows}
+    if len(dims) != 1:
+        raise RuntimeError(f"mixed vector dimensions found for model: {model}")
+    dim = dims.pop()
+    matrix = np.vstack([np.frombuffer(row["vector"], dtype="float32", count=dim) for row in rows]).astype("float32")
+    scores = matrix @ query_vec
     scored: list[dict[str, Any]] = []
-    for row in rows:
-        vector = np.frombuffer(row["vector"], dtype="float32", count=row["dim"])
-        score = float(np.dot(query_vec, vector))
+    for row, score in zip(rows, scores):
         item = dict(row)
         item.pop("vector", None)
-        item["vector_score"] = score
+        item["vector_score"] = float(score)
+        item["retrieval"] = "exact"
         scored.append(item)
+    return scored
 
-    scored.sort(key=lambda item: item["vector_score"], reverse=True)
-    top = scored[: max(candidates, limit)]
-    if rerank and top:
-        top = rerank_results(query, top, reranker_model)
-    return top[:limit]
+
+def _ann_candidates(
+    conn: sqlite3.Connection,
+    np: Any,
+    query_vec: Any,
+    cache_path: Path,
+    model: str,
+    filters: list[str],
+    params: list[Any],
+    *,
+    target: int,
+    ef: int,
+) -> list[dict[str, Any]] | None:
+    ann = _load_ann_index(conn, cache_path, model, ef=max(ef, target))
+    if ann is None:
+        return None
+
+    scored: list[dict[str, Any]] = []
+    k = min(ann.count, max(target * 4, ef, target))
+    while True:
+        labels, distances = ann.index.knn_query(np.asarray([query_vec], dtype="float32"), k=k)
+        pairs: list[tuple[str, float]] = []
+        for label, distance in zip(labels[0], distances[0]):
+            label_int = int(label)
+            if 0 <= label_int < len(ann.chunk_ids):
+                pairs.append((ann.chunk_ids[label_int], 1.0 - float(distance)))
+
+        scored = _hydrate_ann_pairs(conn, pairs, filters, params)
+        if len(scored) >= target or k >= ann.count:
+            break
+        k = min(ann.count, max(k + 1, k * 2))
+    return scored
+
+
+def _hydrate_ann_pairs(
+    conn: sqlite3.Connection,
+    pairs: list[tuple[str, float]],
+    filters: list[str],
+    params: list[Any],
+) -> list[dict[str, Any]]:
+    if not pairs:
+        return []
+    chunk_ids = [chunk_id for chunk_id, _score in pairs]
+    placeholders = ", ".join("?" for _ in chunk_ids)
+    where = [f"c.chunk_id IN ({placeholders})", *filters]
+    rows = conn.execute(
+        f"""
+        SELECT c.*
+        FROM chunks c
+        WHERE {" AND ".join(where)}
+        """,
+        [*chunk_ids, *params],
+    ).fetchall()
+    row_by_id = {row["chunk_id"]: dict(row) for row in rows}
+    hydrated: list[dict[str, Any]] = []
+    for chunk_id, score in pairs:
+        item = row_by_id.get(chunk_id)
+        if item is None:
+            continue
+        item["vector_score"] = score
+        item["retrieval"] = "ann"
+        hydrated.append(item)
+    return hydrated
+
+
+def _load_ann_index(conn: sqlite3.Connection, cache_path: Path, model: str, *, ef: int) -> LoadedAnnIndex | None:
+    try:
+        hnswlib = _hnswlib()
+    except RuntimeError:
+        return None
+
+    ann_path, meta_path = _ann_paths(cache_path, model)
+    if not ann_path.exists() or not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    chunk_ids = meta.get("chunk_ids")
+    if (
+        meta.get("version") != 1
+        or meta.get("model") != model
+        or meta.get("space") != "cosine"
+        or not isinstance(chunk_ids, list)
+        or len(chunk_ids) != int(meta.get("count") or -1)
+        or meta.get("signature") != _vector_signature(conn, model)
+    ):
+        return None
+
+    index = hnswlib.Index(space="cosine", dim=int(meta["dim"]))
+    index.load_index(str(ann_path), max_elements=int(meta["count"]))
+    index.set_ef(min(max(ef, 50), max(int(meta["count"]), 50)))
+    return LoadedAnnIndex(index=index, chunk_ids=[str(chunk_id) for chunk_id in chunk_ids], count=int(meta["count"]))
 
 
 def rerank_results(query: str, rows: list[dict[str, Any]], model: str = DEFAULT_RERANKER_MODEL) -> list[dict[str, Any]]:
@@ -293,6 +518,45 @@ def _rerank_scores(encoder: Any, query: str, texts: list[str]) -> Iterable[float
             yield float(score.score)
         else:
             yield float(score)
+
+
+def _resolved_cache_path(cache_path: Path | None) -> Path:
+    return (cache_path or default_cache_path()).expanduser()
+
+
+def _ann_paths(cache_path: Path, model: str) -> tuple[Path, Path]:
+    model_key = hashlib.sha256(model.encode("utf-8")).hexdigest()[:16]
+    ann_dir = cache_path.parent / f"{cache_path.name}.ann"
+    return ann_dir / f"{model_key}.hnsw", ann_dir / f"{model_key}.json"
+
+
+def _vector_signature(conn: sqlite3.Connection, model: str) -> dict[str, int]:
+    row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS count,
+            COALESCE(MAX(rowid), 0) AS max_rowid,
+            COALESCE(SUM(dim), 0) AS dim_sum,
+            COALESCE(SUM(LENGTH(vector)), 0) AS bytes_sum
+        FROM vectors
+        WHERE model = ?
+        """,
+        (model,),
+    ).fetchone()
+    return {
+        "count": int(row["count"]),
+        "max_rowid": int(row["max_rowid"]),
+        "dim_sum": int(row["dim_sum"]),
+        "bytes_sum": int(row["bytes_sum"]),
+    }
+
+
+def _hnswlib() -> Any:
+    try:
+        import hnswlib
+    except ImportError as exc:
+        raise RuntimeError("hnswlib is required for ANN vector search. Install tw-mail with current dependencies.") from exc
+    return hnswlib
 
 
 def _numpy() -> Any:

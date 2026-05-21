@@ -157,6 +157,7 @@ class TwMailMCPServer:
             chunk_overlap=int(arguments.get("chunk_overlap") or DEFAULT_CHUNK_OVERLAP),
             max_chunks_per_message=int(arguments.get("max_chunks_per_message") or DEFAULT_MAX_CHUNKS_PER_MESSAGE),
             batch_size=int(arguments.get("batch_size") or 64),
+            build_ann=not bool(arguments.get("no_ann", False)),
         )
         return asdict(stats)
 
@@ -181,6 +182,8 @@ class TwMailMCPServer:
             model=str(arguments.get("model") or DEFAULT_EMBEDDING_MODEL),
             reranker_model=str(arguments.get("reranker_model") or DEFAULT_RERANKER_MODEL),
             rerank=not bool(arguments.get("no_rerank", False)),
+            use_ann=not bool(arguments.get("no_ann", False)),
+            ann_ef=int(arguments.get("ann_ef") or 200),
             limit=int(arguments.get("limit") or 8),
             candidates=int(arguments.get("candidates") or 40),
             since=optional_string(arguments.get("since")),
@@ -313,6 +316,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Maximum chunks to index per message for efficient local retrieval.",
                 },
                 "batch_size": {"type": "integer", "minimum": 1, "description": "Embedding batch size."},
+                "no_ann": {"type": "boolean", "description": "Skip building the HNSW ANN sidecar index."},
             }
         ),
     },
@@ -344,6 +348,13 @@ TOOLS: list[dict[str, Any]] = [
                 "model": {"type": "string", "description": "FastEmbed embedding model name."},
                 "reranker_model": {"type": "string", "description": "FastEmbed cross-encoder reranker model name."},
                 "no_rerank": {"type": "boolean", "description": "Disable cross-encoder reranking."},
+                "no_ann": {"type": "boolean", "description": "Use exact vector scan instead of the HNSW ANN sidecar."},
+                "ann_ef": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 2000,
+                    "description": "HNSW search breadth. Higher values trade speed for recall.",
+                },
                 "since": {"type": "string", "description": "Inclusive ISO date or datetime."},
                 "until": {"type": "string", "description": "Inclusive ISO date or datetime."},
                 "mailbox": {"type": "string", "description": "Mailbox name substring."},

@@ -75,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     vector.add_argument("--chunk-overlap", type=int, default=DEFAULT_CHUNK_OVERLAP)
     vector.add_argument("--max-chunks-per-message", type=int, default=DEFAULT_MAX_CHUNKS_PER_MESSAGE)
     vector.add_argument("--batch-size", type=int, default=64)
+    vector.add_argument("--no-ann", action="store_true", help="Skip building the HNSW ANN sidecar index.")
     vector.add_argument("--progress-every", type=int, default=100, help="Print progress to stderr after this many messages. Use 0 to disable.")
     vector.set_defaults(func=cmd_vector_index)
 
@@ -85,6 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
     context.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL)
     context.add_argument("--reranker-model", default=DEFAULT_RERANKER_MODEL)
     context.add_argument("--no-rerank", action="store_true")
+    context.add_argument("--no-ann", action="store_true", help="Use exact vector scan instead of the HNSW ANN sidecar.")
+    context.add_argument("--ann-ef", type=int, default=200, help="HNSW search breadth. Higher values trade speed for recall.")
     context.add_argument("--since")
     context.add_argument("--until")
     context.add_argument("--mailbox")
@@ -183,14 +186,17 @@ def cmd_vector_index(args: argparse.Namespace) -> int:
         chunk_overlap=args.chunk_overlap,
         max_chunks_per_message=args.max_chunks_per_message,
         batch_size=args.batch_size,
+        build_ann=not args.no_ann,
         progress_every=args.progress_every or None,
         progress_stream=sys.stderr,
     )
     print(
         f"messages_seen={stats.messages_seen} messages_indexed={stats.messages_indexed} "
         f"messages_unchanged={stats.messages_unchanged} chunks_indexed={stats.chunks_indexed} "
-        f"chunks_skipped_by_cap={stats.chunks_skipped_by_cap}"
+        f"chunks_skipped_by_cap={stats.chunks_skipped_by_cap} ann_indexed={stats.ann_indexed}"
     )
+    if stats.ann_error:
+        print(f"ann_warning={stats.ann_error}", file=sys.stderr)
     return 0
 
 
@@ -201,6 +207,8 @@ def cmd_context(args: argparse.Namespace) -> int:
         model=args.model,
         reranker_model=args.reranker_model,
         rerank=not args.no_rerank,
+        use_ann=not args.no_ann,
+        ann_ef=args.ann_ef,
         limit=args.limit,
         candidates=args.candidates,
         since=args.since,
