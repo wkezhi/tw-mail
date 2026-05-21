@@ -1,6 +1,6 @@
 # Apple Mail Source
 
-Use `tw-mail` when the user asks to search, inspect, cite, summarize, or use their email/mail as evidence or context.
+Use `tw-mail` when the user asks to search, inspect, cite, summarize, or use their email/mail as evidence or context. Prefer the `tw_mail_*` MCP tools when they are available; otherwise use the CLI.
 
 Safety rules:
 

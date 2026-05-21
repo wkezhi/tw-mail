@@ -8,15 +8,17 @@ from typing import Any
 
 from . import __version__
 from .index import count_messages, get_message, index_mail, parse_date_bound, reset_cache, search_messages
-from .mailbox import default_cache_path, default_mail_root, iter_emlx_paths, latest_mail_version, parse_emlx
+from .mailbox import MAX_INDEX_BODY_CHARS, default_cache_path, default_mail_root, iter_emlx_paths, latest_mail_version, parse_emlx
 from .vector import (
     DEFAULT_CHUNK_CHARS,
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_MAX_CHUNKS_PER_MESSAGE,
     DEFAULT_RERANKER_MODEL,
     semantic_search,
     vector_index,
 )
+from .mcp import main as mcp_main
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
     index.add_argument("--all-versions", action="store_true", help="Scan all Mail V* directories, not just the latest.")
     index.add_argument("--limit", type=int, help="Index at most this many messages.")
     index.add_argument("--no-prune", action="store_true", help="Do not remove cache rows for missing source files.")
+    index.add_argument("--force", action="store_true", help="Re-parse messages even when source mtime and size are unchanged.")
+    index.add_argument("--max-body-chars", type=int, default=MAX_INDEX_BODY_CHARS, help="Maximum body characters to store in the index. show --body can still read more from source.")
+    index.add_argument("--commit-every", type=int, default=1000, help="Commit cache updates after this many messages.")
+    index.add_argument("--progress-every", type=int, default=1000, help="Print progress to stderr after this many messages. Use 0 to disable.")
     index.set_defaults(func=cmd_index)
 
     search = subparsers.add_parser("search", help="Search indexed mail.")
@@ -67,7 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     vector.add_argument("--limit", type=int, help="Vector-index at most this many indexed messages.")
     vector.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS)
     vector.add_argument("--chunk-overlap", type=int, default=DEFAULT_CHUNK_OVERLAP)
+    vector.add_argument("--max-chunks-per-message", type=int, default=DEFAULT_MAX_CHUNKS_PER_MESSAGE)
     vector.add_argument("--batch-size", type=int, default=64)
+    vector.add_argument("--progress-every", type=int, default=100, help="Print progress to stderr after this many messages. Use 0 to disable.")
     vector.set_defaults(func=cmd_vector_index)
 
     context = subparsers.add_parser("context", help="Return vector-ranked, reranked email context for agents.")
@@ -92,6 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     reset = subparsers.add_parser("reset", help="Delete the tw-mail cache.")
     reset.set_defaults(func=cmd_reset)
+
+    mcp = subparsers.add_parser("mcp", help="Run the tw-mail MCP stdio server.")
+    mcp.set_defaults(func=cmd_mcp)
 
     return parser
 
@@ -133,6 +144,11 @@ def cmd_index(args: argparse.Namespace) -> int:
         all_versions=args.all_versions,
         limit=args.limit,
         prune=not args.no_prune,
+        force=args.force,
+        max_body_chars=args.max_body_chars,
+        commit_every=args.commit_every,
+        progress_every=args.progress_every or None,
+        progress_stream=sys.stderr,
     )
     print(
         f"seen={stats.seen} indexed={stats.indexed} unchanged={stats.unchanged} "
@@ -165,11 +181,15 @@ def cmd_vector_index(args: argparse.Namespace) -> int:
         limit=args.limit,
         chunk_chars=args.chunk_chars,
         chunk_overlap=args.chunk_overlap,
+        max_chunks_per_message=args.max_chunks_per_message,
         batch_size=args.batch_size,
+        progress_every=args.progress_every or None,
+        progress_stream=sys.stderr,
     )
     print(
         f"messages_seen={stats.messages_seen} messages_indexed={stats.messages_indexed} "
-        f"messages_unchanged={stats.messages_unchanged} chunks_indexed={stats.chunks_indexed}"
+        f"messages_unchanged={stats.messages_unchanged} chunks_indexed={stats.chunks_indexed} "
+        f"chunks_skipped_by_cap={stats.chunks_skipped_by_cap}"
     )
     return 0
 
@@ -238,6 +258,10 @@ def cmd_reset(args: argparse.Namespace) -> int:
     path = reset_cache(args.cache.expanduser())
     print(f"deleted cache: {path}")
     return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    return mcp_main(["--mail-root", str(args.mail_root), "--cache", str(args.cache)])
 
 
 def print_table(rows: list[dict[str, Any]]) -> None:

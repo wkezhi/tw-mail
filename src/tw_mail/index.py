@@ -5,9 +5,9 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from .mailbox import ParsedMail, default_cache_path, iter_emlx_paths, parse_emlx
+from .mailbox import MAX_INDEX_BODY_CHARS, ParsedMail, default_cache_path, iter_emlx_paths, parse_emlx
 
 
 SCHEMA_VERSION = "1"
@@ -115,10 +115,14 @@ def index_mail(
     all_versions: bool = False,
     limit: int | None = None,
     prune: bool = True,
+    force: bool = False,
+    max_body_chars: int | None = MAX_INDEX_BODY_CHARS,
+    commit_every: int = 1000,
+    progress_every: int | None = None,
+    progress_stream: TextIO | None = None,
 ) -> IndexStats:
     conn = connect(cache_path)
     seen_paths: set[str] = set()
-    stats = IndexStats()
     indexed = unchanged = failed = seen = 0
 
     for path in iter_emlx_paths(mail_root, all_versions=all_versions):
@@ -133,14 +137,24 @@ def index_mail(
                 "SELECT mtime_ns, size FROM messages WHERE path = ?",
                 (path_str,),
             ).fetchone()
-            if existing and existing["mtime_ns"] == stat.st_mtime_ns and existing["size"] == stat.st_size:
+            if not force and existing and existing["mtime_ns"] == stat.st_mtime_ns and existing["size"] == stat.st_size:
                 unchanged += 1
-                continue
-            parsed = parse_emlx(path, mail_root=mail_root)
-            upsert_message(conn, parsed)
-            indexed += 1
+            else:
+                parsed = parse_emlx(path, mail_root=mail_root, max_body_chars=max_body_chars)
+                upsert_message(conn, parsed)
+                indexed += 1
         except Exception:
             failed += 1
+        if commit_every > 0 and seen % commit_every == 0:
+            conn.commit()
+        if progress_every and seen % progress_every == 0:
+            stream = progress_stream
+            if stream is not None:
+                print(
+                    f"seen={seen} indexed={indexed} unchanged={unchanged} failed={failed}",
+                    file=stream,
+                    flush=True,
+                )
 
     pruned = prune_missing(conn, seen_paths) if prune and limit is None else 0
     conn.execute(
@@ -148,6 +162,7 @@ def index_mail(
         ("last_indexed_at", str(int(time.time()))),
     )
     conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
     return IndexStats(seen=seen, indexed=indexed, unchanged=unchanged, failed=failed, pruned=pruned)
 

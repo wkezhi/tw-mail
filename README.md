@@ -55,6 +55,12 @@ tw-mail reset
 
 ## Install
 
+From GitHub:
+
+```sh
+python3 -m pip install --user "git+https://github.com/wkezhi/tw-mail.git"
+```
+
 From a checkout:
 
 ```sh
@@ -96,6 +102,8 @@ tw-mail index --limit 100
 tw-mail vector-index --limit 100
 ```
 
+For large mailboxes, the index stores the first 20,000 body characters by default and commits every 1,000 messages. Vector indexing caps each message at 24 chunks by default. `tw-mail show --body --max-body-chars ...` re-reads the source `.emlx` when deeper inspection is needed.
+
 Search:
 
 ```sh
@@ -126,6 +134,58 @@ Reset the cache:
 tw-mail reset
 ```
 
+## MCP Server
+
+`tw-mail` ships a dependency-free stdio MCP server. It exposes the same safe surface as the CLI:
+
+- `tw_mail_doctor`
+- `tw_mail_index`
+- `tw_mail_vector_index`
+- `tw_mail_search`
+- `tw_mail_context`
+- `tw_mail_show`
+- `tw_mail_reset_cache`
+
+Run it directly:
+
+```sh
+tw-mail-mcp
+```
+
+Or through the main CLI:
+
+```sh
+tw-mail mcp
+```
+
+Codex:
+
+```sh
+codex mcp add tw-mail -- tw-mail-mcp
+```
+
+Claude Code:
+
+```sh
+claude mcp add --scope user tw-mail -- tw-mail-mcp
+```
+
+OpenCode config:
+
+```json
+{
+  "mcp": {
+    "tw-mail": {
+      "type": "local",
+      "command": ["tw-mail-mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+The MCP server follows the same safety model as the CLI: it writes only to the `tw-mail` cache and never writes inside `~/Library/Mail`.
+
 ## Agent Skills
 
 This repo includes reusable instructions:
@@ -139,7 +199,7 @@ Install them locally:
 scripts/install-agent-instructions.sh
 ```
 
-The installer copies the skill into common local agent config directories and adds the OpenCode instruction file to `~/.config/opencode/opencode.json` when that config exists.
+The installer copies the skill into common local agent config directories, adds the OpenCode instruction file to `~/.config/opencode/opencode.json` when that config exists, and best-effort configures the `tw-mail` MCP server for Codex, Claude Code, and OpenCode.
 
 ## Agent Usage Contract
 
@@ -152,6 +212,8 @@ Agents should:
 5. Use `tw-mail context ... --json` for ranked context retrieval.
 6. Use `tw-mail show <doc_id> --json` for evidence.
 7. Cite `doc_id`, subject, sender, date, and mailbox when using a message as a source.
+
+When MCP is available, agents should prefer the equivalent `tw_mail_*` MCP tools over shelling out because the structured results are easier to validate and less likely to flood the conversation.
 
 Agents must not:
 

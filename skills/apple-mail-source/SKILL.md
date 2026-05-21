@@ -5,7 +5,7 @@ description: Use local Apple Mail as a read-only lexical and vector information 
 
 # Apple Mail Source
 
-Use `tw-mail` to inspect Apple Mail. Do not read, write, modify, or query Apple Mail internals directly.
+Use `tw-mail` to inspect Apple Mail. Prefer the `tw_mail_*` MCP tools when they are available; otherwise use the `tw-mail` CLI. Do not read, write, modify, or query Apple Mail internals directly.
 
 ## Safety Rules
 
@@ -30,6 +30,15 @@ Use `tw-mail` to inspect Apple Mail. Do not read, write, modify, or query Apple 
    - `tw-mail show <doc_id> --json`
    - `tw-mail show <doc_id> --json --body --max-body-chars 12000`
 6. Cite `doc_id`, subject, sender, date, and mailbox when using a message as evidence.
+
+MCP equivalents:
+
+- `tw_mail_doctor`
+- `tw_mail_index`
+- `tw_mail_vector_index`
+- `tw_mail_search`
+- `tw_mail_context`
+- `tw_mail_show`
 
 ## Reliability Notes
 

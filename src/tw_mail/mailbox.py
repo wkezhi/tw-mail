@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-MAX_INDEX_BODY_CHARS = 100_000
+MAX_INDEX_BODY_CHARS = 20_000
 
 
 class _HTMLTextExtractor(HTMLParser):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, TextIO
 
 from .index import connect, parse_date_bound
 
@@ -12,6 +12,7 @@ DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_RERANKER_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
 DEFAULT_CHUNK_CHARS = 1200
 DEFAULT_CHUNK_OVERLAP = 160
+DEFAULT_MAX_CHUNKS_PER_MESSAGE = 24
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class VectorIndexStats:
     messages_indexed: int = 0
     messages_unchanged: int = 0
     chunks_indexed: int = 0
+    chunks_skipped_by_cap: int = 0
 
 
 def vector_index(
@@ -29,7 +31,10 @@ def vector_index(
     limit: int | None = None,
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    max_chunks_per_message: int = DEFAULT_MAX_CHUNKS_PER_MESSAGE,
     batch_size: int = 64,
+    progress_every: int | None = None,
+    progress_stream: TextIO | None = None,
 ) -> VectorIndexStats:
     np = _numpy()
     embedder = _embedder(model)
@@ -43,13 +48,16 @@ def vector_index(
         """
     ).fetchall()
 
-    seen = indexed_messages = unchanged_messages = indexed_chunks = 0
+    seen = indexed_messages = unchanged_messages = indexed_chunks = skipped_chunks = 0
     pending: list[tuple[str, str]] = []
 
     for row in rows:
         if limit is not None and seen >= limit:
             break
         seen += 1
+        all_chunks = chunk_message(row, chunk_chars=chunk_chars, overlap=chunk_overlap)
+        chunks = all_chunks[:max_chunks_per_message]
+        skipped_chunks += max(0, len(all_chunks) - len(chunks))
         existing = conn.execute(
             """
             SELECT COUNT(*) AS count
@@ -59,12 +67,18 @@ def vector_index(
             """,
             (row["doc_id"], row["mtime_ns"], row["size"], model),
         ).fetchone()["count"]
-        if existing:
+        if existing == len(chunks) and existing > 0:
             unchanged_messages += 1
+            if progress_every and seen % progress_every == 0 and progress_stream is not None:
+                print(
+                    f"messages_seen={seen} messages_indexed={indexed_messages} "
+                    f"messages_unchanged={unchanged_messages} chunks_indexed={indexed_chunks}",
+                    file=progress_stream,
+                    flush=True,
+                )
             continue
 
         _delete_doc_vectors(conn, row["doc_id"], model)
-        chunks = chunk_message(row, chunk_chars=chunk_chars, overlap=chunk_overlap)
         for idx, text in enumerate(chunks):
             chunk_id = f"{row['doc_id']}:{idx}"
             conn.execute(
@@ -94,6 +108,13 @@ def vector_index(
                 indexed_chunks += _embed_pending(conn, embedder, np, pending, model)
                 pending.clear()
         indexed_messages += 1
+        if progress_every and seen % progress_every == 0 and progress_stream is not None:
+            print(
+                f"messages_seen={seen} messages_indexed={indexed_messages} "
+                f"messages_unchanged={unchanged_messages} chunks_indexed={indexed_chunks}",
+                file=progress_stream,
+                flush=True,
+            )
 
     if pending:
         indexed_chunks += _embed_pending(conn, embedder, np, pending, model)
@@ -106,6 +127,7 @@ def vector_index(
         messages_indexed=indexed_messages,
         messages_unchanged=unchanged_messages,
         chunks_indexed=indexed_chunks,
+        chunks_skipped_by_cap=skipped_chunks,
     )
 
 
@@ -279,4 +301,3 @@ def _numpy() -> Any:
     except ImportError as exc:
         raise RuntimeError("numpy is required for vector search.") from exc
     return np
-
